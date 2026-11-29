@@ -1,0 +1,23 @@
+// Minimal spec extracted from the user's ASPEN context: R12 + c3 only.
+// All events left unannotated so the classifier auto-infers; this should
+// give EncounterWildlife / DeployDrone as environment (triggers only)
+// and the four responses as system.
+
+def_start
+    event EncounterWildlife
+    event AvoidInterference
+    event BackUp
+    event ExitArea
+    event DeployDrone
+    event GroundDrone
+    measure wildlifeDisturbed: boolean
+    measure wildlifeInteractswithDrone: boolean
+    measure damages: boolean
+def_end
+
+rule_start
+    R12 when EncounterWildlife then AvoidInterference
+        unless {wildlifeDisturbed} then BackUp
+        unless {wildlifeInteractswithDrone} then ExitArea within 1 minutes
+    c3 when DeployDrone and {damages} then not GroundDrone within 5 minutes
+rule_end

@@ -4,29 +4,27 @@ normalize_time.py — scale all deadlines in a SLEEC spec by their GCD.
 
 Given a SLEEC spec where every rule deadline and every TimedEM
 ``for N`` duration is a non-negative multiple of some common
-divisor g, this tool produces an equivalent spec in which every
-deadline has been divided by g. The two specs have identical
-realizability verdicts (the time-axis abstraction is sound for
-SLEEC's pointwise semantics — see notes below), but the
-normalized spec's deadlines are smaller, which makes both the
-B_max upper bound and the bounded SAT problem much smaller.
+divisor g, this tool produces a spec in which every deadline has
+been divided by g. This is the TIGHT rewrite of Sleec/sleec_time_unit.py.
 
-Soundness sketch
-----------------
-A bounded realizability check over horizon N seconds with all
-deadlines D_i is equivalent to a bounded check over horizon
-ceil(N/g) "scaled steps" with deadlines D_i/g, because:
+What the rewrite guarantees (and what it does not)
+--------------------------------------------------
+Time in the FOL* encoding is an integer. Dividing every constant by g
+is NOT verdict-preserving:
 
-  - Rule conditions and obligations are evaluated pointwise; no
-    rule references inter-step granularity below g seconds.
-  - Multiple env events placed within the same g-second window
-    are indistinguishable to every rule.
-  - Each TimedEM ``for N seconds`` window of length N is
-    indistinguishable from a length-N/g window in the coarsened
-    model.
+  * tight REALIZABLE on a trace  =>  original REALIZABLE on the stretched
+    trace (multiply every time by g).
+  * tight UNREALIZABLE says nothing about the original. A negative
+    obligation `not X within e` means `x <= t-1 or x >= t+e+1`, and
+    1 and e+1 are not multiples of g; a 60 s window holds up to 61
+    strictly ordered events while a 1-step window holds 2.
+    Counterexample: experiments/chain.sleec is REALIZABLE at 60 s and
+    UNREALIZABLE after /60.
 
-So the normalized spec admits exactly the same set of
-counterexamples (modulo time-axis stretching) as the original.
+For a sound UNREALIZABLE at unit g use the LOOSE rewrite (negative
+windows shrunk by one unit per side); both are driven by
+``sleecRealizibilityCheck.py --normalize-time``. See
+README_realizability.md, section "Time unit".
 
 Output convention
 -----------------

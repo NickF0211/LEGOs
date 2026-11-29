@@ -1,0 +1,9 @@
+def_start
+    event A
+    event B
+def_end
+
+rule_start
+    R1 when A then B within [1 minutes, 2 minutes]
+    R2 when A then not B within 3 minutes
+rule_end

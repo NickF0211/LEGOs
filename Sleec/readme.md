@@ -93,6 +93,7 @@ python3 sleecRealizibilityCheck.py demo.sleec --sample 5 --realizability-check
 | `--check-situational` | Run the static **situational-conflict** check (measure valuations under which two or more rules require contradictory responses). No `--sample` needed. |
 | `--check-concern` | Run the static **concern** check against `concern_start ... concern_end`. Reports concerns the rules fail to address. No `--sample` needed. |
 | `--check-purpose` | Run the static **purpose** check against `purpose_start ... purpose_end`. Reports purposes the rules fail to satisfy (i.e. rules that block intended behavior). No `--sample` needed. |
+| `--normalize-time [G]` | Time-unit abstraction: run at horizon N counted in units of g seconds (g = gcd of all deadlines, or G). Loose rewrite decides UNREALIZABLE for the original; tight rewrite decides REALIZABLE for g-aligned environments; otherwise g is refined. Also applies to `--auto-bound` and `--max-bound`; per component with `--decompose`. See `README_realizability.md`, "Time unit". |
 | `--quiet` | Suppress solver chatter. |
 
 The five "static check" flags above replace the corresponding GUI
@@ -121,7 +122,8 @@ found (the diagnostic is informational); `2` only on parse / file
 errors.
 
 Exit codes: `0` = REALIZABLE, `1` = UNREALIZABLE on at least one trace,
-`2` = aborted (event-classification or relation-classification error).
+`2` = aborted (event-classification or relation-classification error),
+`3` = INCONCLUSIVE (solver budget hit, or the unit descent ended undecided).
 
 For full flag help: `python3 sleecRealizibilityCheck.py --help`. The
 table above lists the most-used flags; a few additional flags

@@ -1348,7 +1348,7 @@ class RealizabilityChecker:
 
     def __init__(self, model, N: int, *, model_str: Optional[str] = None,
                  mode: str = "strong", decompose: bool = False,
-                 record_proof: bool = False):
+                 record_proof: bool = False, vol_bound: int = 200):
         if N < 1:
             raise ValueError("N must be >= 1")
         if not model_str:
@@ -1372,6 +1372,16 @@ class RealizabilityChecker:
         # UNREALIZABLE verdict reports the failing component's rules and the
         # full sampled trace, with no proof-derived minimization/highlight.
         self.record_proof = record_proof
+        # Volume budget for the FOL* search (objects in the minimal model).
+        # The trace alone needs one Measure object per step plus its env
+        # events, and each (rule, step) may need a response object, so long
+        # horizons exhaust a fixed budget and come back "inconclusive".
+        # Raising it makes the IBS search much slower (a 243-step trace with
+        # 5 rules did not finish in 25 min), so the default stays at 200.
+        self.vol_bound = vol_bound
+
+    def _volume_budget(self, trace: dict, n_rules: int) -> int:
+        return self.vol_bound
 
     def check(self, trace: dict, *, verbose: bool = False) -> RealizabilityVerdict:
         """Run the bounded realizability check against `trace`.
@@ -1528,6 +1538,10 @@ class RealizabilityChecker:
                     exist(Measure, lambda m, t=t_lit: EQ(m.time, t))
                 )
 
+        vol_budget = self._volume_budget(trace, len(rules))
+        if verbose:
+            print(f"[realizability] volume budget {vol_budget}", file=sys.stderr)
+
         # --- 4. Per-component solve loop. ------------------------------------
         # Short-circuit as soon as any component is UNREALIZABLE.
         overall_status = "realizable"
@@ -1609,7 +1623,7 @@ class RealizabilityChecker:
                 Actions, [], True,
                 min_solution=False, final_min_solution=True,
                 restart=False, boundary_case=False,
-                universal_blocking=False, vol_bound=200,
+                universal_blocking=False, vol_bound=vol_budget,
                 ret_model=True, scalar_mask=scalar_mask,
                 record_proof=self.record_proof,
             )
@@ -1635,7 +1649,7 @@ class RealizabilityChecker:
             clear_all(Actions)
             reset_rules(og_rules)
             measure_inv.clear()
-            clear_relational_constraints(relational_constraints)
+            clear_relational_constraints(global_relational_constraints)
             derivation_rule.reset()
         except Exception:
             pass  # best-effort cleanup
@@ -1747,12 +1761,16 @@ class RealizabilityChecker:
         return None
 
 
-def print_sampled_trace(result, *, index: Optional[int] = None) -> None:
+def print_sampled_trace(result, *, index: Optional[int] = None,
+                        unit: int = 1) -> None:
     N = result["N"]
     header = "Maximum-triggering partial trace"
     if index is not None:
         header = f"Trace #{index} (maximum-triggering)"
     print(f"\n=== {header} (N={N}) ===")
+    if unit > 1:
+        print(f"Time unit:          {unit} s  (t=k is second (k-1)*{unit}+1; "
+              f"horizon N={N} units = {N * unit} s)")
     print(f"Environment events: {', '.join(result['environment_events']) or '(none)'}")
     all_ms = (result.get("bool_measures", []) +
               result.get("num_measures", []) +
@@ -1782,23 +1800,38 @@ def print_sampled_trace(result, *, index: Optional[int] = None) -> None:
 
 
 def print_realizability_result(trace: dict, verdict: "RealizabilityVerdict",
-                                *, index: Optional[int] = None) -> None:
-    """Print the outcome of a bounded-weak realizability check on a trace.
+                                *, index: Optional[int] = None,
+                                unit: int = 1, unit_status: Optional[str] = None) -> None:
+    """Print the outcome of a bounded realizability check on a trace.
 
     Realizable traces get a concise OK banner. Unrealizable traces get a
     prominent *** UNREALIZABLE PARTIAL TRACE *** banner with the offending
     trace re-printed so the user can see exactly which env events + measure
     valuations the checker found infeasible.
+
+    With a time unit g > 1 (``--normalize-time``), `unit_status` is the
+    combined loose/tight status: REALIZABLE is then stated for environments
+    aligned to g-second units, and "undecided" means loose SAT but tight
+    UNSAT, so the unit is refined.
     """
     tag = f" (trace #{index})" if index is not None else ""
-    if verdict.status == "realizable":
-        print(f"\n[realizability{tag}] REALIZABLE — the partial trace admits a "
-              "bounded extension under which no SLEEC rule is demonstrably "
-              "violated before the horizon.")
+    utag = f" at unit {unit}s" if unit > 1 else ""
+    status = unit_status or verdict.status
+    if status == "undecided":
+        print(f"\n[realizability{tag}] UNDECIDED{utag} — the loose rewrite is "
+              "realizable but the tight one is not; the verdict does not "
+              "transfer at this unit. Refining the unit.")
+        return
+    if status == "realizable":
+        qual = (f" (against environments aligned to {unit}-second units)"
+                if unit > 1 else "")
+        print(f"\n[realizability{tag}] REALIZABLE{utag}{qual} — the partial trace "
+              "admits a bounded extension under which no SLEEC rule is "
+              "demonstrably violated before the horizon.")
         return
 
-    if verdict.status == "inconclusive":
-        print(f"\n[realizability{tag}] INCONCLUSIVE (UNKNOWN) — the solver hit "
+    if status == "inconclusive":
+        print(f"\n[realizability{tag}] INCONCLUSIVE (UNKNOWN){utag} — the solver hit "
               "its volume/iteration bound before deciding this trace. This is "
               "NOT a conflict and NOT a proof of unrealizability; the search "
               "continues with other traces. Try --decompose or a larger bound.")
@@ -1814,8 +1847,13 @@ def print_realizability_result(trace: dict, verdict: "RealizabilityVerdict",
         return ("T" if v else "F") if isinstance(v, bool) else str(v)
 
     print("\n" + "!" * 72)
-    print(f"!!! UNREALIZABLE{tag}  (N={N})")
+    nstr = f"N={N}" if unit == 1 else f"N={N} units = {N * unit} s, unit {unit}s"
+    print(f"!!! UNREALIZABLE{tag}  ({nstr})")
     print("!" * 72)
+    if unit > 1:
+        print(f"(certificate for the original spec: the environment below, "
+              f"with events at multiples of {unit} s and measures held inside "
+              f"each unit, admits no system extension; times are in units)")
 
     if has_witness:
         # ---- Proof diagnosis: clash + minimized rules + minimized trace ----
@@ -2026,6 +2064,16 @@ def _search_one(spec_text: str, *, args, label_prefix: str = "") -> dict:
             "T_max": T_max, "B_max": B_max}
 
 
+def _run_search(spec_text: str, *, args, label_prefix: str = "") -> dict:
+    """_search_one, or the unit-aware escalation when --normalize-time is set."""
+    if getattr(args, "normalize_time", None):
+        import sleec_time_unit as _tu
+        return _tu.escalation_search(spec_text, args=args, label_prefix=label_prefix)
+    r = _search_one(spec_text, args=args, label_prefix=label_prefix)
+    r.setdefault("unit", 1)
+    return r
+
+
 def _auto_bound_search(args) -> int:
     """Exponential-escalation realizability search.
 
@@ -2055,7 +2103,7 @@ def _auto_bound_search(args) -> int:
             print(f"# auto-bound search on {args.filename}")
             print(f"#   decomposition: OFF")
             print()
-        result = _search_one(spec_text, args=args, label_prefix="")
+        result = _run_search(spec_text, args=args, label_prefix="")
         return _report_single(result)
 
     # Decomposed mode: independent per-component searches.
@@ -2102,21 +2150,25 @@ def _auto_bound_search(args) -> int:
             normalized_rules=normalized_rules,
         )
 
-        result = _search_one(comp_spec_text, args=args, label_prefix="  ")
+        result = _run_search(comp_spec_text, args=args, label_prefix="  ")
         result["component_index"] = i
         per_component.append(result)
 
         if not args.quiet:
+            _g = result.get("unit", 1) or 1
+            _u = f" units of {_g} s" if _g > 1 else ""
             print(f"  [component {i}] verdict: {result['verdict']}  "
-                  f"(horizon {result['horizon']:,}, "
+                  f"(horizon {result['horizon']:,}{_u}, "
                   f"{result['iters']} iter(s))")
             print()
 
         # Early-exit on first UNREAL.
         if result["verdict"] == "UNREALIZABLE":
+            _g = result.get("unit", 1) or 1
+            _u = f" units of {_g} s = {result['horizon'] * _g:,} s" if _g > 1 else ""
             print(f"!!! UNREALIZABLE — component {i} of "
                   f"{len(decomp.components)} is unrealizable at horizon "
-                  f"N={result['horizon']:,}. By the Decomposition Theorem, "
+                  f"N={result['horizon']:,}{_u}. By the Decomposition Theorem, "
                   f"the whole spec is unbounded-unrealizable.")
             return 1
         if result["verdict"] == "ERROR":
@@ -2127,10 +2179,15 @@ def _auto_bound_search(args) -> int:
     inconclusive = [r for r in per_component if r["verdict"] == "INCONCLUSIVE"]
 
     if not inconclusive:
+        _units = sorted({(r.get("unit", 1) or 1) for r in realized})
+        _qual = ""
+        if any(g > 1 for g in _units):
+            _qual = (" Certified for environments aligned to the components' "
+                     f"time units ({', '.join(f'{g} s' for g in _units)}).")
         print(f"[auto-bound] REALIZABLE — all {len(realized)} component(s) "
               f"certified (each reached its own B_max with REAL). By "
               f"Decomposition + Completeness, the spec is "
-              f"unbounded-realizable.")
+              f"unbounded-realizable.{_qual}")
         return 0
     print(f"[auto-bound] INCONCLUSIVE — "
           f"{len(realized)}/{len(per_component)} component(s) certified, "
@@ -2139,8 +2196,11 @@ def _auto_bound_search(args) -> int:
           f"analysis is sound for unrealizability only.")
     if not args.quiet:
         for r in inconclusive:
+            _g = r.get("unit", 1) or 1
+            _u = f" units of {_g} s" if _g > 1 else ""
+            _what = "no violation up to" if _g > 1 else "REAL at"
             print(f"  Component {r['component_index']}: "
-                  f"REAL at N={r['horizon']:,}, B_max={r['B_max']:,}, "
+                  f"{_what} N={r['horizon']:,}{_u}, B_max={r['B_max']:,}{_u}, "
                   f"used {r['iters']} iter(s)")
     return 0
 
@@ -2148,26 +2208,177 @@ def _auto_bound_search(args) -> int:
 def _report_single(result: dict) -> int:
     """Render the result of a single monolithic search."""
     print()
+    g = result.get("unit", 1) or 1
+    u = f" units of {g} s" if g > 1 else ""
+    secs = (lambda n: f" = {n * g:,} s") if g > 1 else (lambda n: "")
     if result["verdict"] == "ERROR":
         return 2
     if result["verdict"] == "UNREALIZABLE":
-        print(f"!!! UNREALIZABLE at horizon N={result['horizon']:,} "
+        print(f"!!! UNREALIZABLE at horizon N={result['horizon']:,}{u}"
+              f"{secs(result['horizon'])} "
               f"(after {result['iters']} iter(s)). Spec is "
               f"unbounded-unrealizable by monotonicity.")
         return 1
     if result["verdict"] == "REALIZABLE":
-        print(f"[auto-bound] REALIZABLE — REAL at N={result['horizon']:,} "
-              f">= B_max={result['B_max']:,}. Spec is unbounded-realizable "
-              f"by the Completeness Theorem.")
+        qual = (f" Certified for environments aligned to {g}-second units."
+                if g > 1 else "")
+        print(f"[auto-bound] REALIZABLE — REAL at N={result['horizon']:,}{u} "
+              f">= B_max={result['B_max']:,}{u}. Spec is unbounded-realizable "
+              f"by the Completeness Theorem.{qual}")
         return 0
     # INCONCLUSIVE
     if result["horizon"] == 0:
         print(f"[auto-bound] INCONCLUSIVE — no successful iteration completed")
         return 0
+    bmax = result['B_max'] if result['B_max'] != float('inf') else 'infinity'
+    if g > 1:
+        print(f"[auto-bound] INCONCLUSIVE — no violation found up to "
+              f"N={result['horizon']:,}{u}{secs(result['horizon'])} (loose rewrite "
+              f"satisfiable), stopped before the certification horizon "
+              f"B_max(g)={bmax}{u}. Bounded analysis is sound for "
+              f"unrealizability only.")
+        return 0
     print(f"[auto-bound] INCONCLUSIVE — REAL at N={result['horizon']:,}, "
-          f"stopped before reaching B_max="
-          f"{result['B_max'] if result['B_max'] != float('inf') else 'infinity'}. "
+          f"stopped before reaching B_max={bmax}. "
           f"Bounded analysis is sound for unrealizability only.")
+    return 0
+
+
+def _max_bound_at_unit(args) -> int:
+    """--max-bound --normalize-time: B_max at the spec's (or each component's)
+    time unit, in units and in seconds."""
+    import sleec_time_unit as _tu
+    spec_text = read_model_file(args.filename)
+    pinned = args.time_unit
+
+    def one(text: str, prefix: str) -> None:
+        info = _tu.compute_time_unit(text)
+        g = pinned or info.g
+        if pinned and info.g % pinned:
+            print(f"{prefix}unit {pinned} s does not divide the spec's gcd "
+                  f"{info.g} s; not scalable", file=sys.stderr)
+            return
+        r = _tu.b_max_at_unit(text, g)
+        if r["has_eventually"]:
+            print(f"{prefix}unit g = {g} s ({info.reason}); B_max = infinity "
+                  f"(spec uses `eventually`)")
+            return
+        print(f"{prefix}unit g = {g} s ({info.reason})")
+        print(f"{prefix}B_max(g) = {r['b_max']:,} units = {r['b_max'] * g:,} s"
+              f"   (T_max = {r['T_max']} units, |R| = {r['rule_count']}, "
+              f"|H| = {r['h_size']})")
+        if info.blockers and not args.quiet:
+            for b in info.blockers:
+                print(f"{prefix}  not scalable: {b}")
+
+    if not args.decompose:
+        print(f"# {args.filename}")
+        one(spec_text, "  ")
+        return 0
+    comps = _tu.component_spec_texts(spec_text)
+    print(f"# {args.filename}: {len(comps)} component(s)")
+    for i, (text, n_rules, n_rels) in enumerate(comps, 1):
+        print(f"  Component {i} ({n_rules} rule(s), {n_rels} relation(s)):")
+        one(text, "    ")
+    return 0
+
+
+def _normalized_sample_run(args) -> int:
+    """--sample N --realizability-check --normalize-time: the unit-aware
+    bounded check, whole spec or per component."""
+    import sleec_time_unit as _tu
+    spec_text = read_model_file(args.filename)
+    units = [args.time_unit] if args.time_unit else None
+    mode = "weak" if args.weak else "strong"
+
+    def report(oc: "_tu.TraceOutcome", i: int) -> None:
+        idx = i if args.k > 1 else None
+        print_sampled_trace(oc.trace, index=idx, unit=oc.g)
+        print_realizability_result(oc.trace, oc.verdict, index=idx, unit=oc.g,
+                                   unit_status=oc.status)
+        if oc.hint is not None:
+            print(f"[normalize-time] slot diagnosis: {oc.hint.reason}; next unit {oc.hint.g_next} s")
+
+    def run(text: str, label: str) -> "_tu.UnitRunResult":
+        info = _tu.compute_time_unit(text)
+        print(f"\n{label}time unit g = {info.g} s ({info.reason})")
+        for b in info.blockers:
+            print(f"{label}  not scalable: {b}")
+        if units and info.g % units[0]:
+            print(f"error: unit {units[0]} s does not divide the spec's gcd "
+                  f"{info.g} s", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            return _tu.bounded_unit_check(
+                text, args.sample, units=units, k=args.k, mode=mode,
+                record_proof=args.proof_diagnosis,
+                legacy_sampler=args.legacy_sampler,
+                verbose=not args.quiet, on_trace=report)
+        except Exception as exc:
+            name = type(exc).__name__
+            if name == "EventClassificationError":
+                from sleec_event_classification import format_conflicts
+                print("\nrealizability run aborted: event classification "
+                      "produced conflicts.\n", file=sys.stderr)
+                print(format_conflicts(exc.classification), file=sys.stderr)
+                raise SystemExit(2)
+            if name == "RelationClassificationError":
+                print("\nrealizability run aborted: unsupported relation kind.\n",
+                      file=sys.stderr)
+                print(str(exc), file=sys.stderr)
+                raise SystemExit(2)
+            raise
+
+    def summarize(res: "_tu.UnitRunResult", label: str) -> None:
+        tried = ", ".join(f"{g}s" for g in res.units_tried)
+        print(f"{label}units tried: {tried}; final unit {res.g} s; "
+              f"horizon N={args.sample} units = {args.sample * res.g} s")
+
+    if not args.decompose:
+        res = run(spec_text, "[normalize-time] ")
+        summarize(res, "[normalize-time] ")
+        return _overall_verdict(res.status, res.g)
+
+    comps = _tu.component_spec_texts(spec_text)
+    print(f"\n[normalize-time] {len(comps)} component(s); each gets its own unit")
+    statuses: List[Tuple[str, int]] = []
+    for i, (text, n_rules, n_rels) in enumerate(comps, 1):
+        label = f"[component {i}/{len(comps)}] "
+        print(f"\n== Component {i}/{len(comps)} ({n_rules} rule(s), {n_rels} relation(s)) ==")
+        res = run(text, label)
+        summarize(res, label)
+        statuses.append((res.status, res.g))
+        if res.status == "unrealizable":
+            print(f"\n[realizability] component {i} is UNREALIZABLE; by the "
+                  "Decomposition Theorem the whole spec is unrealizable.")
+            return _overall_verdict("unrealizable", res.g)
+    if all(s == "realizable" for s, _ in statuses):
+        gs = sorted({g for _, g in statuses})
+        return _overall_verdict("realizable", max(gs), all_units=gs)
+    return _overall_verdict("inconclusive", 1)
+
+
+def _overall_verdict(status: str, g: int, *, all_units: Optional[List[int]] = None) -> int:
+    if status == "unrealizable":
+        print("\n[realizability] OVERALL: UNREALIZABLE — a genuine conflict was "
+              "found on at least one trace"
+              + (f" (certificate at unit {g} s, valid for the original spec)."
+                 if g > 1 else "."))
+        return 1
+    if status == "inconclusive":
+        print("\n[realizability] OVERALL: INCONCLUSIVE — no conflict found, but "
+              "the solver hit its volume/iteration bound on at least one trace, "
+              "or the unit descent ended undecided. NOT a proof of "
+              "unrealizability.")
+        return 3
+    units = all_units or [g]
+    qual = ""
+    if any(u > 1 for u in units):
+        qual = (" Stated for environments aligned to the time unit"
+                + (f"s {', '.join(f'{u} s' for u in units)}" if len(units) > 1
+                   else f" {units[0]} s") + ".")
+    print(f"\n[realizability] OVERALL: REALIZABLE across all sampled traces at "
+          f"this horizon.{qual}")
     return 0
 
 
@@ -2275,13 +2486,43 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-iters", type=int, default=20, metavar="K",
                         help="Maximum number of solver calls in the "
                              "auto-bound search (default: 20).")
+    parser.add_argument("--normalize-time", nargs="?", const="auto", default=None,
+                        metavar="G",
+                        help="Time-unit abstraction. Compute the unit g (gcd of "
+                             "all deadline bounds and `for` durations, in "
+                             "seconds; or the given G) and run the bounded "
+                             "check at horizon N counted in units. Each trace "
+                             "is checked against the loose rewrite (negative "
+                             "windows shrunk by one unit per side): UNSAT is "
+                             "UNREALIZABLE for the original spec. If SAT, the "
+                             "tight rewrite is checked: SAT is REALIZABLE for "
+                             "environments aligned to g-second units; UNSAT "
+                             "refines g to its next divisor. With --decompose "
+                             "the unit is computed per component. Applies to "
+                             "--realizability-check, --auto-bound and "
+                             "--max-bound.")
     args = parser.parse_args(argv)
+
+    if args.normalize_time is not None and args.normalize_time != "auto":
+        try:
+            args.normalize_time = int(args.normalize_time)
+            if args.normalize_time < 1:
+                raise ValueError
+        except ValueError:
+            print(f"error: --normalize-time expects a positive integer number of "
+                  f"seconds or no value (auto), got {args.normalize_time!r}",
+                  file=sys.stderr)
+            return 2
+    # escalation_search reads args.time_unit (int to pin, else None = auto).
+    args.time_unit = args.normalize_time if isinstance(args.normalize_time, int) else None
 
     if not os.path.isfile(args.filename):
         print(f"error: file not found: {args.filename}", file=sys.stderr)
         return 2
 
     # Standalone --max-bound mode: compute and print B_max, then exit.
+    if args.max_bound and args.normalize_time:
+        return _max_bound_at_unit(args)
     if args.max_bound:
         import importlib.util as _ilu
         _tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -2381,6 +2622,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.k < 1:
             print("error: --k K must be >= 1", file=sys.stderr)
             return 2
+        if args.normalize_time and args.realizability_check:
+            return _normalized_sample_run(args)
         sampler_cls = TraceSampler if args.legacy_sampler else AbstractTraceSampler
         try:
             sampler = sampler_cls(model, args.sample, verbose=not args.quiet)

@@ -1,0 +1,14 @@
+def_start
+    event A
+    event B
+    event C
+    event D
+def_end
+
+rule_start
+    R1 when A then B within 60 seconds
+    R2 when A then C within 60 seconds
+    R3 when A then D within 60 seconds
+    R4 when B then not C within 60 seconds
+    R5 when C then not D within 60 seconds
+rule_end
